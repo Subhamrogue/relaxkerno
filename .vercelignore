@@ -1,0 +1,5 @@
+tests/
+self-host/
+README.md
+.env*
+node_modules/

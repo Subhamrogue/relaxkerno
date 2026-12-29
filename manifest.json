@@ -1,0 +1,18 @@
+{
+  "name": "RelaxKerno — Hybrid Cloud IDE",
+  "short_name": "RelaxKerno",
+  "description": "Standalone online IDE for Java 21, Python, C, C++, Go, Rust, Kotlin, C#, SQL, JS, TS, and live HTML/CSS/JS preview.",
+  "start_url": "/",
+  "scope": "/",
+  "display": "standalone",
+  "background_color": "#090B10",
+  "theme_color": "#0C0F15",
+  "icons": [
+    {
+      "src": "/icon.svg",
+      "sizes": "any",
+      "type": "image/svg+xml",
+      "purpose": "any maskable"
+    }
+  ]
+}

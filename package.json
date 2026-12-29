@@ -1,0 +1,17 @@
+{
+  "name": "relaxkerno",
+  "version": "1.0.0",
+  "description": "RelaxKerno — Standalone Hybrid Browser + Cloud IDE (Java 21, Python, C, C++, JavaScript, TypeScript)",
+  "type": "module",
+  "private": true,
+  "scripts": {
+    "test": "node tests/run_tests.mjs",
+    "check": "node --check app.js && node --check workers/js-worker.js && node --check workers/ts-worker.js && node --check workers/py-worker.js"
+  },
+  "engines": {
+    "node": ">=20"
+  },
+  "dependencies": {
+    "@vercel/schedules": "^0.1.0"
+  }
+}

@@ -1,0 +1,3 @@
+User-agent: *
+Allow: /
+Sitemap: https://relaxkerno.vercel.app/sitemap.xml

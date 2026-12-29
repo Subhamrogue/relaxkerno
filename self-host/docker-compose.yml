@@ -1,0 +1,15 @@
+services:
+  javaforge-api:
+    build:
+      context: ..
+      dockerfile: deploy/Dockerfile
+    ports:
+      - "8000:8000"
+    environment:
+      JAVAFORGE_TOKEN: "${JAVAFORGE_TOKEN:-change-me-to-a-strong-secret}"
+      JAVAFORGE_MAX_HEAP: "512m"
+    mem_limit: 1g
+    cpus: 1.5
+    security_opt:
+      - no-new-privileges:true
+    restart: unless-stopped
