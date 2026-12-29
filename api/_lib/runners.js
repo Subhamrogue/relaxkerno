@@ -1,6 +1,9 @@
 // Real cloud execution adapters (zero simulation, zero fabricated outputs).
-//   Fast path for single-file Java 17 / Python 3.13 / C17 / C++17 / Node 22 / TS 5.6: Judge0 CE (~1.9s, exact CPU & RAM!)
-//   Multi-file / Java 21+ / packages / failover: Wandbox (zero-mutation default-package launcher -> NEVER renames user classes!)
+// Multi-provider automatic failover so no single free-tier outage breaks execution:
+//   - Paiza.io (keyless guest API, ~1.5–2.3s for Go/Rust/C/C#/Kotlin, full stdin + time/mem)
+//   - Wandbox (keyless, OpenJDK 21 multi-file/packages/vthreads, GCC 13.2, Python, SQLite 3.46, Mono 6.12)
+//   - Judge0 CE (keyless, JDK 17/Python 3.13/GCC 14.1/Node 22/TS 5.6/Go/Rust/Kotlin/C#/SQLite)
+//   - Official Playgrounds: JetBrains Kotlin API (1.7s), Rust Playground (2.5s), Go Playground (2.7s)
 
 import { parseDiagnostics } from './diagnostics.js';
 
@@ -17,6 +20,45 @@ const WANDBOX_COMPILERS = {
   cpp: 'gcc-13.2.0',
   javascript: 'nodejs-20.17.0',
   typescript: 'typescript-5.6.2',
+  csharp: 'mono-6.12.0.199',
+  sql: 'sqlite-3.46.1',
+};
+
+const WANDBOX_LABELS = {
+  java: 'Cloud · OpenJDK 21 (Wandbox)',
+  python: 'Cloud · Python 3.15 (Wandbox)',
+  c: 'Cloud · GCC 13.2 C17 (Wandbox)',
+  cpp: 'Cloud · GCC 13.2 C++17 (Wandbox)',
+  javascript: 'Cloud · Node.js 20 (Wandbox)',
+  typescript: 'Cloud · TypeScript 5.6 (Wandbox)',
+  csharp: 'Cloud · C# Mono 6.12 (Wandbox)',
+  sql: 'Cloud · SQLite 3.46 (Wandbox)',
+};
+
+const PAIZA_LANGS = {
+  java: 'java',
+  python: 'python3',
+  c: 'c',
+  cpp: 'cpp',
+  javascript: 'javascript',
+  typescript: 'typescript',
+  go: 'go',
+  rust: 'rust',
+  kotlin: 'kotlin',
+  csharp: 'csharp',
+};
+
+const PAIZA_LABELS = {
+  java: 'Cloud · Java (Paiza)',
+  python: 'Cloud · Python 3 (Paiza)',
+  c: 'Cloud · C (Paiza)',
+  cpp: 'Cloud · C++ (Paiza)',
+  javascript: 'Cloud · Node.js (Paiza)',
+  typescript: 'Cloud · TypeScript (Paiza)',
+  go: 'Cloud · Go (Paiza)',
+  rust: 'Cloud · Rust (Paiza)',
+  kotlin: 'Cloud · Kotlin (Paiza)',
+  csharp: 'Cloud · C# (Paiza)',
 };
 
 const JUDGE0_LANG_IDS = {
@@ -217,7 +259,7 @@ export async function runOnWandbox({ files, entryFile, language, stdin = '', tim
     ok: statusNum === 0 && !compileFailed,
     stage: compileFailed ? 'compile' : 'run',
     engine: 'cloud-wandbox',
-    engineLabel: `Cloud · OpenJDK 21 (Wandbox)`,
+    engineLabel: WANDBOX_LABELS[language] || `Cloud (${compiler})`,
     language,
     mainClass: effectiveEntry,
     stdout: programOut,
@@ -329,28 +371,248 @@ export async function runOnJudge0({ files, entryFile, language, stdin = '', time
   };
 }
 
+export async function runOnPaiza({ files, entryFile, language, stdin = '', timeoutSec = 20 }) {
+  const paizaLang = PAIZA_LANGS[language];
+  if (!paizaLang) throw new Error(`Paiza does not map language: ${language}`);
+
+  const t0 = Date.now();
+  const effectiveEntry = entryFile && files[entryFile] ? entryFile : Object.keys(files)[0];
+  let source_code = files[effectiveEntry] || Object.values(files)[0] || '';
+  if (language === 'java') {
+    if (Object.keys(files).length > 1 || PACKAGE_RE.test(source_code)) {
+      throw new Error('Multi-file or packaged Java uses Wandbox OpenJDK 21.');
+    }
+    const prep = prepareJavaForJudge0(files, entryFile);
+    source_code = prep.source_code;
+  }
+
+  const deadline = t0 + Math.min(25, Math.max(4, timeoutSec)) * 1000;
+  const createRes = await fetch('https://api.paiza.io/runners/create', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    signal: AbortSignal.timeout(10_000),
+    body: JSON.stringify({
+      source_code,
+      language: paizaLang,
+      input: String(stdin ?? ''),
+      api_key: 'guest',
+    }),
+  });
+  if (!createRes.ok) throw new Error(`Paiza create HTTP ${createRes.status}`);
+  const created = await createRes.json();
+  if (!created?.id) throw new Error(created?.error || 'Paiza returned no runner id');
+
+  let detail = null;
+  while (Date.now() < deadline) {
+    await new Promise((r) => setTimeout(r, 550));
+    const pollRes = await fetch(
+      `https://api.paiza.io/runners/get_details?id=${encodeURIComponent(created.id)}&api_key=guest`,
+      { signal: AbortSignal.timeout(10_000) }
+    );
+    if (!pollRes.ok) throw new Error(`Paiza poll HTTP ${pollRes.status}`);
+    detail = await pollRes.json();
+    if (detail.status === 'completed') break;
+  }
+
+  if (!detail || detail.status !== 'completed') {
+    return {
+      ok: false, stage: 'timeout', engine: 'cloud-paiza',
+      engineLabel: PAIZA_LABELS[language] || `Cloud (${paizaLang})`,
+      language, mainClass: effectiveEntry, stdout: clampOut(detail?.stdout || ''),
+      stderr: `Execution timed out after ${timeoutSec}s.`,
+      exitCode: 124, compileMs: 0, runMs: Date.now() - t0, peakMemMb: null, diagnostics: [],
+    };
+  }
+
+  const compileFailed = detail.build_result === 'failure';
+  const buildErr = clampOut([detail.build_stderr, detail.build_stdout].filter(Boolean).join('\n'));
+  const stdout = clampOut(detail.stdout || '');
+  const runErr = clampOut(detail.stderr || '');
+  const stderr = compileFailed ? buildErr : [buildErr, runErr].filter(Boolean).join('\n');
+  const exitCode = Number(detail.exit_code ?? (compileFailed ? 1 : 0));
+  const ok = !compileFailed && detail.result === 'success' && exitCode === 0;
+  const memBytes = Number(detail.memory);
+  const peakMemMb = Number.isFinite(memBytes) && memBytes > 0 ? Math.round((memBytes / (1024 * 1024)) * 10) / 10 : null;
+  const cpuTimeSec = detail.time !== null && detail.time !== undefined && detail.time !== '' ? Number(detail.time) : null;
+  const missingJar = language === 'java' ? detectExternalJavaJar(files) : null;
+
+  return {
+    ok,
+    stage: compileFailed ? 'compile' : (detail.result === 'timeout' ? 'timeout' : 'run'),
+    engine: 'cloud-paiza',
+    engineLabel: PAIZA_LABELS[language] || `Cloud (${paizaLang})`,
+    language,
+    mainClass: effectiveEntry,
+    stdout,
+    stderr,
+    exitCode: Number.isFinite(exitCode) ? exitCode : 1,
+    compileMs: compileFailed ? (Date.now() - t0) : 0,
+    runMs: cpuTimeSec !== null && Number.isFinite(cpuTimeSec) ? Math.max(1, Math.round(cpuTimeSec * 1000)) : (Date.now() - t0),
+    peakMemMb,
+    cpuTimeSec: Number.isFinite(cpuTimeSec) ? cpuTimeSec : null,
+    diagnostics: parseDiagnostics(stderr, files, language, effectiveEntry),
+    limits: { timeoutSec: Math.min(25, timeoutSec), maxHeap: 'Shared sandbox', network: 'Isolated' },
+    notice: compileFailed && missingJar
+      ? `External library ${missingJar} is not preinstalled on the free public runner. Use the included self-host Docker runner for Maven JARs.`
+      : null,
+  };
+}
+
+async function runOnKotlinPlayground({ files, entryFile, timeoutSec = 20 }) {
+  const t0 = Date.now();
+  const effectiveEntry = entryFile && files[entryFile] ? entryFile : Object.keys(files)[0];
+  const text = files[effectiveEntry] || '';
+  const r = await fetch('https://api.kotlinlang.org/api/2.1.20/compiler/run', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    signal: AbortSignal.timeout(Math.min(20, Math.max(5, timeoutSec)) * 1000),
+    body: JSON.stringify({ args: '', files: [{ name: effectiveEntry.endsWith('.kt') ? effectiveEntry : 'Main.kt', text }], confType: 'java' }),
+  });
+  if (!r.ok) throw new Error(`Kotlin Playground HTTP ${r.status}`);
+  const d = await r.json();
+  const errList = Object.entries(d.errors || {}).flatMap(([file, arr]) =>
+    (arr || []).filter((e) => e.severity === 'ERROR').map((e) => `${file}:${(e.interval?.start?.line ?? 0) + 1}:${(e.interval?.start?.ch ?? 0) + 1}: error: ${e.message}`)
+  );
+  const rawText = String(d.text || '');
+  const stdout = clampOut(rawText.replace(/<outStream>|<\/outStream>|<errStream>[\s\S]*?<\/errStream>/g, ''));
+  const errMatch = rawText.match(/<errStream>([\s\S]*?)<\/errStream>/);
+  const exMsg = d.exception ? `${d.exception.fullName || 'Exception'}: ${d.exception.message || ''}` : '';
+  const stderr = clampOut([...errList, errMatch ? errMatch[1] : '', exMsg].filter(Boolean).join('\n'));
+  const compileFailed = errList.length > 0;
+  return {
+    ok: !compileFailed && !d.exception && !(errMatch && errMatch[1].trim()),
+    stage: compileFailed ? 'compile' : 'run',
+    engine: 'cloud-kotlin-official',
+    engineLabel: 'Cloud · Kotlin 2.1 (Official)',
+    language: 'kotlin',
+    mainClass: effectiveEntry,
+    stdout,
+    stderr,
+    exitCode: compileFailed || d.exception ? 1 : 0,
+    compileMs: compileFailed ? (Date.now() - t0) : 0,
+    runMs: compileFailed ? 0 : (Date.now() - t0),
+    peakMemMb: null,
+    cpuTimeSec: null,
+    diagnostics: parseDiagnostics(stderr, files, 'kotlin', effectiveEntry),
+    limits: { timeoutSec: 15, maxHeap: 'Kotlin Playground', network: 'Isolated' },
+    notice: null,
+  };
+}
+
+async function runOnRustPlayground({ files, entryFile, timeoutSec = 20 }) {
+  const t0 = Date.now();
+  const effectiveEntry = entryFile && files[entryFile] ? entryFile : Object.keys(files)[0];
+  const code = files[effectiveEntry] || '';
+  const r = await fetch('https://play.rust-lang.org/execute', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    signal: AbortSignal.timeout(Math.min(20, Math.max(5, timeoutSec)) * 1000),
+    body: JSON.stringify({ channel: 'stable', mode: 'debug', edition: '2021', crateType: 'bin', tests: false, code, backtrace: false }),
+  });
+  if (!r.ok) throw new Error(`Rust Playground HTTP ${r.status}`);
+  const d = await r.json();
+  const ok = Boolean(d.success);
+  const stderr = clampOut(d.stderr || '');
+  const compileFailed = !ok && /error(\[E\d+\])?:/.test(stderr);
+  return {
+    ok,
+    stage: compileFailed ? 'compile' : 'run',
+    engine: 'cloud-rust-official',
+    engineLabel: 'Cloud · Rust Stable (Official)',
+    language: 'rust',
+    mainClass: effectiveEntry,
+    stdout: clampOut(d.stdout || ''),
+    stderr,
+    exitCode: ok ? 0 : 1,
+    compileMs: compileFailed ? (Date.now() - t0) : 0,
+    runMs: compileFailed ? 0 : (Date.now() - t0),
+    peakMemMb: null,
+    cpuTimeSec: null,
+    diagnostics: parseDiagnostics(stderr, files, 'rust', effectiveEntry),
+    limits: { timeoutSec: 15, maxHeap: 'Rust Playground', network: 'Isolated' },
+    notice: null,
+  };
+}
+
+async function runOnGoPlayground({ files, entryFile, timeoutSec = 15 }) {
+  const t0 = Date.now();
+  const effectiveEntry = entryFile && files[entryFile] ? entryFile : Object.keys(files)[0];
+  const body = files[effectiveEntry] || '';
+  const r = await fetch('https://go.dev/_/compile?backend=', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+    signal: AbortSignal.timeout(Math.min(15, Math.max(5, timeoutSec)) * 1000),
+    body: new URLSearchParams({ version: '2', body, withVet: 'false' }),
+  });
+  if (!r.ok) throw new Error(`Go Playground HTTP ${r.status}`);
+  const d = await r.json();
+  const errors = clampOut(d.Errors || '');
+  const events = Array.isArray(d.Events) ? d.Events : [];
+  const stdout = clampOut(events.filter((e) => e.Kind === 'stdout').map((e) => e.Message).join(''));
+  const stderrRun = clampOut(events.filter((e) => e.Kind === 'stderr').map((e) => e.Message).join(''));
+  const combinedErr = [errors, stderrRun].filter(Boolean).join('\n');
+  const compileFailed = Boolean(errors);
+  return {
+    ok: !compileFailed && !stderrRun,
+    stage: compileFailed ? 'compile' : 'run',
+    engine: 'cloud-go-official',
+    engineLabel: 'Cloud · Go Stable (Official)',
+    language: 'go',
+    mainClass: effectiveEntry,
+    stdout,
+    stderr: combinedErr,
+    exitCode: compileFailed || stderrRun ? 1 : 0,
+    compileMs: compileFailed ? (Date.now() - t0) : 0,
+    runMs: compileFailed ? 0 : (Date.now() - t0),
+    peakMemMb: null,
+    cpuTimeSec: null,
+    diagnostics: parseDiagnostics(combinedErr, files, 'go', effectiveEntry),
+    limits: { timeoutSec: 10, maxHeap: 'Go Playground', network: 'Isolated' },
+    notice: null,
+  };
+}
+
 export async function executeCloud(params) {
   const { files, language, entryFile } = params;
   const isMultiFile = Object.keys(files).length > 1;
   const entrySrc = files[entryFile] || Object.values(files)[0] || '';
   const needsJava21 = language === 'java' && (isMultiFile || PACKAGE_RE.test(entrySrc) || JAVA21_ONLY_RE.test(entrySrc));
 
-  // Route single-file non-Java21 programs to Judge0 CE FIRST (~1.9s vs Wandbox ~6-8s!)
-  // Route multi-file, packaged, or Java 21+ programs directly to Wandbox OpenJDK 21.
-  const hasWandbox = Boolean(WANDBOX_COMPILERS[language]);
   let order;
-  if (!hasWandbox) {
-    order = ['judge0'];
+  if (language === 'sql') {
+    // Both Wandbox & Judge0 run SQLite 3 (Paiza uses MySQL, so avoid dialect mismatch!)
+    order = ['wandbox', 'judge0'];
+  } else if (language === 'go') {
+    order = ['paiza', 'go-official', 'judge0'];
+  } else if (language === 'rust') {
+    order = ['paiza', 'rust-official', 'judge0'];
+  } else if (language === 'kotlin') {
+    order = ['paiza', 'kotlin-official', 'judge0'];
+  } else if (language === 'csharp') {
+    order = ['paiza', 'wandbox', 'judge0'];
+  } else if (language === 'c') {
+    order = isMultiFile ? ['wandbox', 'paiza', 'judge0'] : ['paiza', 'wandbox', 'judge0'];
+  } else if (needsJava21 || (isMultiFile && language !== 'java')) {
+    order = ['wandbox', 'paiza', 'judge0'];
   } else {
-    order = (needsJava21 || (isMultiFile && language !== 'java'))
-      ? ['wandbox', 'judge0']
-      : ['judge0', 'wandbox'];
+    order = ['paiza', 'wandbox', 'judge0'];
   }
+
+  const runners = {
+    paiza: runOnPaiza,
+    wandbox: runOnWandbox,
+    judge0: runOnJudge0,
+    'go-official': runOnGoPlayground,
+    'rust-official': runOnRustPlayground,
+    'kotlin-official': runOnKotlinPlayground,
+  };
 
   let lastErr = null;
   for (const target of order) {
+    const fn = runners[target];
+    if (!fn) continue;
     try {
-      return target === 'judge0' ? await runOnJudge0(params) : await runOnWandbox(params);
+      return await fn(params);
     } catch (err) {
       lastErr = err;
     }
